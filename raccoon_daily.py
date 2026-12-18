@@ -41,6 +41,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -71,6 +72,8 @@ WINTER_MAKEUP_PATH = "%s/activities/%s/checkin/makeup" % (_WINTER_API, WINTER_AC
 WINTER_CONSENT_PATH = _WINTER_API + "/winter/consent"
 WINTER_REWARDS_PATH = _WINTER_API + "/winter/checkin/rewards"
 WINTER_REWARD_CLAIM_PATH = _WINTER_API + "/winter/checkin/rewards/%s/claim"
+WINTER_ASSETS_PATH = "%s/activities/%s/me/assets" % (_WINTER_API, WINTER_ACTIVITY)
+WINTER_LOTTERY_DRAW_PATH = "%s/activities/%s/lottery/draw" % (_WINTER_API, WINTER_ACTIVITY)
 ACTIVE_CHAT_MODEL = os.environ.get("RACCOON_ACTIVE_MODEL", "").strip() or "sn-sensenova-6-8-flash-lite"
 CLIENT_NAME = "raccoon-work"
 CLIENT_PLATFORM = "desktop-windows"
@@ -452,7 +455,17 @@ def community_request(method, path, token, body=None, timeout=20):
 
 def run_winter_event(token):
     """21 天打卡挑战（community 2026-winter）：同意规则 → 读日历 → 补签 → 领里程碑奖励。"""
-    summary = {"consent": None, "checked_days": 0, "makeup": [], "rewards_claimed": [], "errors": []}
+    summary = {
+        "consent": None,
+        "checked_days": 0,
+        "makeup": [],
+        "rewards_claimed": [],
+        "lottery": [],
+        "draw_count": 0,
+        "nut_balance": 0,
+        "total_checkin_days": 0,
+        "errors": [],
+    }
     consent_resp = community_request("GET", WINTER_CONSENT_PATH, token)
     consent_payload = json_of(consent_resp)
     consent_data = consent_payload.get("data") if isinstance(consent_payload.get("data"), dict) else {}
@@ -526,6 +539,31 @@ def run_winter_event(token):
                 "领奖 %s 失败：%s"
                 % (reward.get("prize_name") or reward_id, claim_payload.get("message") or biz or claim_resp.status_code)
             )
+
+    # 每周转盘抽奖 + 资产状态（draw_count / nut_balance / total_checkin_days）
+    try:
+        assets_resp = community_request("GET", WINTER_ASSETS_PATH, token)
+        assets_payload = json_of(assets_resp)
+        ad = assets_payload.get("data") if isinstance(assets_payload.get("data"), dict) else {}
+        summary["draw_count"] = int(ad.get("draw_count") or 0)
+        summary["nut_balance"] = int(ad.get("nut_balance") or 0)
+        summary["total_checkin_days"] = int(ad.get("total_checkin_days") or 0)
+        draws = min(summary["draw_count"], 10)
+        for _ in range(draws):
+            draw_resp = community_request(
+                "POST", WINTER_LOTTERY_DRAW_PATH, token, body={"request_id": str(uuid.uuid4())}
+            )
+            draw_payload = json_of(draw_resp)
+            biz = str(draw_payload.get("biz_code") or draw_payload.get("code") or "")
+            if draw_resp.status_code == 200 and (biz in ("success", "0", "") or draw_payload.get("code") == 0):
+                dd = draw_payload.get("data") if isinstance(draw_payload.get("data"), dict) else {}
+                prize = str(dd.get("prize_name") or dd.get("prize") or dd.get("name") or "").strip()
+                summary["lottery"].append(prize or "抽奖成功")
+            else:
+                summary["errors"].append("抽奖失败：%s" % (draw_payload.get("message") or biz or draw_resp.status_code))
+                break
+    except Exception:
+        pass
     return summary
 
 
@@ -577,6 +615,10 @@ def do_checkin(account):
                 bits.append("补签 " + "、".join(winter["makeup"]))
             if winter.get("rewards_claimed"):
                 bits.append("打卡奖励 " + "、".join(winter["rewards_claimed"]))
+            if winter.get("lottery"):
+                bits.append("转盘抽奖 " + "、".join(winter["lottery"]))
+            elif winter.get("draw_count"):
+                bits.append("待抽奖 %d 次" % winter["draw_count"])
             if winter.get("errors"):
                 bits.append("；".join(winter["errors"][:2]))
             parts.append("21天打卡：" + ("；".join(bits) if bits else "暂无进度"))

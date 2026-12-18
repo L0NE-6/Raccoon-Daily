@@ -93,6 +93,10 @@ class RaccoonTaskTests(unittest.TestCase):
                 })
             if path == rc.WINTER_REWARD_CLAIM_PATH % 34 and method == "POST":
                 return FakeResponse({"biz_code": "success", "data": {"reward_order_id": 1}})
+            if path == rc.WINTER_ASSETS_PATH:
+                return FakeResponse({"biz_code": "success", "data": {"draw_count": 1, "nut_balance": 88, "total_checkin_days": 3}})
+            if path == rc.WINTER_LOTTERY_DRAW_PATH and method == "POST":
+                return FakeResponse({"biz_code": "success", "data": {"prize_name": "坚果 ×8"}})
             raise AssertionError("unexpected %s %s" % (method, path))
 
         with mock.patch.object(rc, "community_request", side_effect=fake_community):
@@ -103,6 +107,11 @@ class RaccoonTaskTests(unittest.TestCase):
         self.assertEqual([], summary["errors"])
         self.assertTrue(any(c[0] == "POST" and c[1] == rc.WINTER_MAKEUP_PATH for c in calls))
         self.assertTrue(any(c[1] == rc.WINTER_REWARD_CLAIM_PATH % 34 for c in calls))
+        self.assertEqual(1, summary["draw_count"])
+        self.assertEqual(["坚果 ×8"], summary["lottery"])
+        draw_calls = [c for c in calls if c[1] == rc.WINTER_LOTTERY_DRAW_PATH]
+        self.assertEqual(1, len(draw_calls))
+        self.assertTrue(draw_calls[0][2].get("request_id"))
 
     def test_do_checkin_runs_task_center_active_chat_and_winter(self):
         calls = []

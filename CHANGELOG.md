@@ -6,6 +6,7 @@
 - 新增 7 日活跃可选活跃对话（`--active-chat` / `RACCOON_ACTIVE_CHAT=1`）。
 - 新增 21 天打卡挑战（community `2026-winter`）：同意规则、日历回读、每周补签（≤2 次）、3/7/14/21 天里程碑奖励领取；`--skip-winter` 可关闭。
 - 新增 `--skip-tasks` 与 `RACCOON_COMMUNITY_URL` / `RACCOON_WINTER_ACTIVITY` 覆盖项。
+- 新增每周转盘抽奖：`GET .../me/assets` 读 `draw_count`/`nut_balance`，`POST .../lottery/draw {request_id}` 抽完（≤10 次）。
 
 ## v1.1.1（2026-11-10）
 
