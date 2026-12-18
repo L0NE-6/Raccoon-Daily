@@ -246,6 +246,14 @@ python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动�
 ---
 
 <a id="tests"></a>
+## 🎯 任务中心（积分任务 + 21 天打卡）
+
+- 积分任务页 `GET /api/web/points/v1/tasks`：回读新人任务（`register_pack` / `desktop_login` / `mobile_login`）、受邀任务（`active_7d` / `first_payment`）与邀请码；桌面端/移动端登录奖励沿用原 grant 端点。
+- 7 日活跃：`--active-chat` 或 `RACCOON_ACTIVE_CHAT=1` 时用最低倍率模型发一条最小对话（有效使用；登录/刷新/访问不计）。
+- 21 天打卡挑战（`2026-winter`，community API）：自动同意活动规则、读取打卡日历、按周补签（最多 2 次，配额不足自动停）、领取 3/7/14/21 天里程碑奖励；`--skip-winter` / `RACCOON_WINTER=off` 可关闭。
+- 不自动处理：`first_payment`（需真实付费）、邀请新用户、每日打卡本体（需桌面端完成当日案例）、AI 出道赛投稿。
+- 开关：`--skip-tasks` / `RACCOON_TASKS=off` 关闭任务中心；`RACCOON_COMMUNITY_URL` / `RACCOON_WINTER_ACTIVITY` 可覆盖活动地址。
+
 ## 🧪 测试
 
 ```powershell

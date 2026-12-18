@@ -1,5 +1,12 @@
 # 更新日志
 
+## Unreleased
+
+- 新增积分任务页回读（`/api/web/points/v1/tasks`）：新人任务 / 受邀任务 / 邀请码。
+- 新增 7 日活跃可选活跃对话（`--active-chat` / `RACCOON_ACTIVE_CHAT=1`）。
+- 新增 21 天打卡挑战（community `2026-winter`）：同意规则、日历回读、每周补签（≤2 次）、3/7/14/21 天里程碑奖励领取；`--skip-winter` 可关闭。
+- 新增 `--skip-tasks` 与 `RACCOON_COMMUNITY_URL` / `RACCOON_WINTER_ACTIVITY` 覆盖项。
+
 ## v1.1.1（2026-11-10）
 
 - 账单请求从 `type=all` 改为服务端收入过滤 `type=income`，保留最近 60 条窗口。

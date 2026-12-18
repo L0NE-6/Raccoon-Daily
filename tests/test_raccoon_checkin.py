@@ -132,6 +132,8 @@ class CheckinFlowTests(unittest.TestCase):
 
         with mock.patch.object(rc, "QUERY_ONLY", False), \
                 mock.patch.object(rc, "ONBOARDING", False), \
+                mock.patch.object(rc, "TASK_CENTER", False), \
+                mock.patch.object(rc, "WINTER_EVENT", False), \
                 mock.patch.object(rc, "call_with_auth", side_effect=fake_call), \
                 mock.patch.object(rc, "visit_page", side_effect=lambda *_: calls.append("visit")), \
                 mock.patch.object(rc, "account_balance", side_effect=lambda *_: calls.append("balance")), \
@@ -146,6 +148,8 @@ class CheckinFlowTests(unittest.TestCase):
     def test_visit_failure_is_best_effort(self):
         with mock.patch.object(rc, "QUERY_ONLY", False), \
                 mock.patch.object(rc, "ONBOARDING", False), \
+                mock.patch.object(rc, "TASK_CENTER", False), \
+                mock.patch.object(rc, "WINTER_EVENT", False), \
                 mock.patch.object(rc, "call_with_auth", side_effect=lambda _a, fn: fn(self.account())), \
                 mock.patch.object(rc, "visit_page", side_effect=RuntimeError("visit failed")), \
                 mock.patch.object(rc, "account_balance", return_value={"available_points": 300}), \
@@ -161,6 +165,8 @@ class CheckinFlowTests(unittest.TestCase):
     def test_query_only_skips_visit_and_balance(self):
         with mock.patch.object(rc, "QUERY_ONLY", True), \
                 mock.patch.object(rc, "ONBOARDING", False), \
+                mock.patch.object(rc, "TASK_CENTER", False), \
+                mock.patch.object(rc, "WINTER_EVENT", False), \
                 mock.patch.object(rc, "call_with_auth", side_effect=lambda _a, fn: fn(self.account())), \
                 mock.patch.object(rc, "visit_page") as visit, \
                 mock.patch.object(rc, "account_balance") as balance, \

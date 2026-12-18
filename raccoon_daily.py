@@ -61,6 +61,17 @@ USER_INFO_PATH = "/api/web/auth/v1/user_info"
 BALANCE_PATH = "/api/web/points/v1/balance"
 BILLS_PATH = "/api/web/points/v2/bills?paging.limit=60&type=income"
 REFRESH_PATH = "/api/web/auth/v1/refresh"
+TASKS_PATH = "/api/web/points/v1/tasks"
+CHAT_PATH = "/api/web/llm/v2/chat/completions"
+COMMUNITY_ORIGIN = os.environ.get("RACCOON_COMMUNITY_URL", "").strip() or "https://community.xiaohuanxiong.com"
+WINTER_ACTIVITY = os.environ.get("RACCOON_WINTER_ACTIVITY", "").strip() or "2026-winter"
+_WINTER_API = "/api/web/community/v1"
+WINTER_CALENDAR_PATH = "%s/activities/%s/checkin/calendar" % (_WINTER_API, WINTER_ACTIVITY)
+WINTER_MAKEUP_PATH = "%s/activities/%s/checkin/makeup" % (_WINTER_API, WINTER_ACTIVITY)
+WINTER_CONSENT_PATH = _WINTER_API + "/winter/consent"
+WINTER_REWARDS_PATH = _WINTER_API + "/winter/checkin/rewards"
+WINTER_REWARD_CLAIM_PATH = _WINTER_API + "/winter/checkin/rewards/%s/claim"
+ACTIVE_CHAT_MODEL = os.environ.get("RACCOON_ACTIVE_MODEL", "").strip() or "sn-sensenova-6-8-flash-lite"
 CLIENT_NAME = "raccoon-work"
 CLIENT_PLATFORM = "desktop-windows"
 CLIENT_VERSION = "v1.1.5"
@@ -72,6 +83,9 @@ ONLY = None
 QUERY_ONLY = False
 NO_NOTIFY = False
 ONBOARDING = True
+TASK_CENTER = True
+WINTER_EVENT = True
+ACTIVE_CHAT = os.environ.get("RACCOON_ACTIVE_CHAT", "").strip().lower() in ("1", "true", "on", "yes")
 
 BEIJING = timezone(timedelta(hours=8))
 DAILY_GRANT = "daily_grant"
@@ -379,6 +393,142 @@ def checkin_result(items, started, now=None):
     }
 
 
+def fetch_task_center(token, credentials=None):
+    """积分任务页（/events/tasks）：新人任务 / 受邀专属任务 / 邀请信息。"""
+    response = request("GET", ORIGIN + TASKS_PATH, headers=desktop_headers(token, credentials),
+                       timeout=20, retries=2)
+    payload = json_of(response)
+    if response.status_code in (401, 403) or payload.get("code") == 200003:
+        raise AuthExpired("登录状态失效，请重新登录（或用 refresh_token 自动续期）")
+    if response.status_code != 200:
+        raise RuntimeError("tasks 返回 HTTP %s" % response.status_code)
+    data = unwrap_api(payload)
+    if not isinstance(data, dict):
+        raise RuntimeError("tasks 响应缺少 data 对象")
+    return data
+
+
+def summarize_task_center(data):
+    states = []
+    for key in ("new_user_task_states", "invitee_task_states"):
+        value = data.get(key)
+        if isinstance(value, list):
+            states.extend(item for item in value if isinstance(item, dict))
+    done = [item for item in states if str(item.get("status")) == "completed"]
+    pending = [
+        item for item in states
+        if str(item.get("status")) not in ("completed", "expired", "not_eligible", "risk_revoked")
+    ]
+    invite = data.get("invite") if isinstance(data.get("invite"), dict) else {}
+    parts = ["积分任务 %d/%d" % (len(done), len(states))]
+    if pending:
+        parts.append("待完成：" + "、".join(str(item.get("key") or "?") for item in pending))
+    if invite.get("invite_code"):
+        parts.append("邀请码 %s" % invite.get("invite_code"))
+    return "；".join(parts), pending
+
+
+def send_active_chat(token, credentials=None, model=None):
+    """发一条最小对话，用于 7 日活跃任务（有效使用；登录/刷新/访问不算）。"""
+    headers = desktop_headers(token, credentials)
+    headers["Content-Type"] = "application/json"
+    body = {
+        "model": model or ACTIVE_CHAT_MODEL,
+        "messages": [{"role": "user", "content": "只回复 OK"}],
+        "stream": False,
+        "max_tokens": 16,
+    }
+    response = request("POST", ORIGIN + CHAT_PATH, headers=headers, body=body, timeout=60, retries=1)
+    return response.status_code == 200
+
+
+def community_request(method, path, token, body=None, timeout=20):
+    headers = {
+        "Authorization": "Bearer %s" % strip_bearer(token),
+        "Accept": "application/json",
+    }
+    return request(method, COMMUNITY_ORIGIN + path, headers=headers, body=body, timeout=timeout, retries=2)
+
+
+def run_winter_event(token):
+    """21 天打卡挑战（community 2026-winter）：同意规则 → 读日历 → 补签 → 领里程碑奖励。"""
+    summary = {"consent": None, "checked_days": 0, "makeup": [], "rewards_claimed": [], "errors": []}
+    consent_resp = community_request("GET", WINTER_CONSENT_PATH, token)
+    consent_payload = json_of(consent_resp)
+    consent_data = consent_payload.get("data") if isinstance(consent_payload.get("data"), dict) else {}
+    accepted = consent_data.get("accepted")
+    if accepted is False:
+        accept_resp = community_request("POST", WINTER_CONSENT_PATH, token, body={"accepted": True})
+        accept_payload = json_of(accept_resp)
+        accept_data = accept_payload.get("data") if isinstance(accept_payload.get("data"), dict) else {}
+        accepted = accept_data.get("accepted") is True
+    summary["consent"] = accepted
+
+    calendar_resp = community_request("GET", WINTER_CALENDAR_PATH, token)
+    calendar_payload = json_of(calendar_resp)
+    calendar_data = calendar_payload.get("data") if isinstance(calendar_payload.get("data"), dict) else {}
+    cycles = calendar_data.get("cycles") if isinstance(calendar_data.get("cycles"), list) else []
+    today = beijing_today()
+    checked_days = 0
+    current_cycle = None
+    for cycle in cycles:
+        if not isinstance(cycle, dict):
+            continue
+        for day in cycle.get("days") or []:
+            if isinstance(day, dict) and str(day.get("status") or "").startswith("checked"):
+                checked_days += 1
+        if str(cycle.get("cycle_start") or "") <= today <= str(cycle.get("cycle_end") or ""):
+            current_cycle = cycle
+    summary["checked_days"] = checked_days
+
+    if current_cycle:
+        used = int(current_cycle.get("makeup_used") or 0)
+        limit = min(2, int(current_cycle.get("makeup_limit") or 0))
+        missed = [
+            day.get("date") for day in (current_cycle.get("days") or [])
+            if isinstance(day, dict) and day.get("status") == "missed" and day.get("date")
+        ]
+        for date in missed:
+            if used >= limit:
+                break
+            resp = community_request("POST", WINTER_MAKEUP_PATH, token, body={"target_date": date})
+            payload = json_of(resp)
+            biz = str(payload.get("biz_code") or payload.get("code") or "")
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            result = str(data.get("result") or "").upper()
+            if resp.status_code == 200 and (biz in ("success", "0", "") or payload.get("code") == 0) and result not in ("FAILED",):
+                summary["makeup"].append(str(date))
+                used += 1
+            else:
+                message = str(payload.get("message") or biz or ("HTTP %s" % resp.status_code))
+                summary["errors"].append("补签 %s 失败：%s" % (date, message))
+                if "quota" in message.lower() or "makeup_quota_empty" in message:
+                    break
+
+    rewards_resp = community_request("GET", WINTER_REWARDS_PATH, token)
+    rewards_payload = json_of(rewards_resp)
+    rewards = rewards_payload.get("data") if isinstance(rewards_payload.get("data"), list) else []
+    for reward in rewards:
+        if not isinstance(reward, dict):
+            continue
+        if reward.get("available") is not True or reward.get("claimed") is True:
+            continue
+        reward_id = reward.get("id")
+        if reward_id is None:
+            continue
+        claim_resp = community_request("POST", WINTER_REWARD_CLAIM_PATH % reward_id, token)
+        claim_payload = json_of(claim_resp)
+        biz = str(claim_payload.get("biz_code") or claim_payload.get("code") or "")
+        if claim_resp.status_code == 200 and (biz in ("success", "0", "") or claim_payload.get("code") == 0):
+            summary["rewards_claimed"].append(str(reward.get("prize_name") or reward_id))
+        else:
+            summary["errors"].append(
+                "领奖 %s 失败：%s"
+                % (reward.get("prize_name") or reward_id, claim_payload.get("message") or biz or claim_resp.status_code)
+            )
+    return summary
+
+
 def do_checkin(account):
     started = time.time()
     if not QUERY_ONLY:
@@ -399,6 +549,39 @@ def do_checkin(account):
             parts.extend(claim_onboarding(account))
         except Exception as error:
             parts.append("新手奖励领取异常：%s" % error)
+
+    if not QUERY_ONLY and TASK_CENTER:
+        try:
+            data = call_with_auth(account, lambda acc: fetch_task_center(acc["token"], acc))
+            text, pending = summarize_task_center(data)
+            parts.append(text)
+            if ACTIVE_CHAT and any(str(item.get("key")) == "active_7d" for item in pending):
+                try:
+                    sent = call_with_auth(account, lambda acc: send_active_chat(acc["token"], acc))
+                    if sent:
+                        refreshed = call_with_auth(account, lambda acc: fetch_task_center(acc["token"], acc))
+                        text2, _ = summarize_task_center(refreshed)
+                        parts.append("活跃对话已发送；" + text2)
+                except Exception as error:
+                    parts.append("活跃对话失败：%s" % error)
+        except Exception as error:
+            parts.append("任务中心异常：%s" % error)
+
+    if not QUERY_ONLY and WINTER_EVENT:
+        try:
+            winter = run_winter_event(account["token"])
+            bits = []
+            if winter.get("checked_days"):
+                bits.append("已打卡 %d 天" % winter["checked_days"])
+            if winter.get("makeup"):
+                bits.append("补签 " + "、".join(winter["makeup"]))
+            if winter.get("rewards_claimed"):
+                bits.append("打卡奖励 " + "、".join(winter["rewards_claimed"]))
+            if winter.get("errors"):
+                bits.append("；".join(winter["errors"][:2]))
+            parts.append("21天打卡：" + ("；".join(bits) if bits else "暂无进度"))
+        except Exception as error:
+            parts.append("21天打卡异常：%s" % error)
     return decision["ok"], "；".join(parts)
 
 
@@ -790,7 +973,7 @@ def claim_onboarding(account):
 
 
 def main():
-    global ONLY, QUERY_ONLY, NO_NOTIFY, ONBOARDING
+    global ONLY, QUERY_ONLY, NO_NOTIFY, ONBOARDING, TASK_CENTER, WINTER_EVENT, ACTIVE_CHAT
     args = sys.argv[1:]
     if "--query" in args:
         QUERY_ONLY = True
@@ -798,6 +981,12 @@ def main():
         NO_NOTIFY = True
     if "--skip-onboarding" in args:
         ONBOARDING = False
+    if "--skip-tasks" in args:
+        TASK_CENTER = False
+    if "--skip-winter" in args:
+        WINTER_EVENT = False
+    if "--active-chat" in args:
+        ACTIVE_CHAT = True
     if "--only" in args:
         try:
             ONLY = int(args[args.index("--only") + 1])
