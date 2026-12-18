@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## v1.2.0（2026-12-18）
 
 - 新增积分任务页回读（`/api/web/points/v1/tasks`）：新人任务 / 受邀任务 / 邀请码。
 - 新增 7 日活跃可选活跃对话（`--active-chat` / `RACCOON_ACTIVE_CHAT=1`）。

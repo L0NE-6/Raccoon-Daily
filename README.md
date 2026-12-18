@@ -6,13 +6,13 @@
 
 **小浣熊每日积分 · 微信扫码登录 · 单文件青龙脚本 · 多账号**
 
-> 当前版本：**v1.1.1**（2026-11-10） · 认证方式：登录 JWT + Refresh Token
+> 当前版本：**v1.2.0**（2026-12-18） · 认证方式：登录 JWT + Refresh Token · 新增 21 天打卡挑战 + 每周转盘抽奖
 
 **[简体中文](README.md)** · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
 每日积分 · 新手奖励 · 账单回读 · Token 续期 · 多账号 · 青龙 · Actions
 
-<img src="https://img.shields.io/badge/Version-v1.1.1-2ea44f?style=for-the-badge&logo=github" alt="Version v1.1.1" />
+<img src="https://img.shields.io/badge/Version-v1.2.0-2ea44f?style=for-the-badge&logo=github" alt="Version v1.2.0" />
 <img src="https://img.shields.io/github/stars/L0NE-6/Raccoon-Daily?style=for-the-badge&label=Stars&color=FFC75F&logo=github" alt="Stars" />
 <img src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.8+" />
 <img src="https://img.shields.io/badge/Qinglong-ready-4EAA25?style=for-the-badge" alt="Qinglong" />
@@ -325,7 +325,7 @@ Raccoon-Daily/
 <a id="release"></a>
 ## 📦 版本与发布
 
-当前标签为 `v1.1.1`。发布包不得包含 `raccoon_tokens.json`、新手奖励台账或账号导出文件。
+当前标签为 `v1.2.0`。发布包不得包含 `raccoon_tokens.json`、新手奖励台账或账号导出文件。
 
 ### 📦 版本与发布
 
