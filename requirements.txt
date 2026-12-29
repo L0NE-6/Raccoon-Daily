@@ -1,1 +1,6 @@
 requests>=2.25.0
+
+# 可选：每日积分领取（阿里云滑块验证码）用 playwright 驱动浏览器
+# pip install playwright && playwright install chromium
+# 未安装时脚本会跳过浏览器领取并给出提示；--no-browser-claim 可显式跳过
+# playwright>=1.40.0

@@ -9,6 +9,11 @@
    2. GET /api/web/points/v1/balance         余额硬依赖，确认账户可用额度
    3. GET /api/web/points/v2/bills           只认 daily_grant、到期时间与清零配对
       「今日」和 01:30 宽限固定按北京时间（UTC+8），不跟随宿主机时区
+   4. 每日积分手动领取（2026-12-09 起）：setting_info.daily_point_claim
+      - status=claimable 时用 playwright 打开官网工作台，点「领取积分」→ 拖阿里云滑块
+        → 页面自己提交 daily-claim（带 captcha_param）→ 回读 setting_info / 余额 / 账单对账
+      - status=claimed 直接记「今日每日积分已领」
+      - 浏览器不可用时降级提示，不阻断其它任务；--no-browser-claim 可显式跳过
    3. 新手任务：首次电脑端 / 手机端登录奖励（各一次性，名义 3000 积分）
       - 两条端点互不共享额度：桌面端领过的账号，手机端那条照样能领
       - 领取结果记本机台账（raccoon_onboarding.json），结算过的不再重复探测 / 提示
@@ -31,18 +36,25 @@
    python raccoon_daily.py --skip-onboarding  只做每日签到，不碰新手奖励
    python raccoon_daily.py --only 2           只跑第 2 个账号
    python raccoon_daily.py --no-notify        不推送
+   python raccoon_daily.py --no-browser-claim 跳过每日积分浏览器领取（不做验证码）
 
 📄 依赖：requests
+   每日积分领取（阿里云滑块验证码）为可选能力：pip install playwright
+   并使用系统 Chromium / Google Chrome（或 playwright install chromium）
 """
 import base64
 import hashlib
 import hmac
 import json
+import math
 import os
+import random
+import shutil
 import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import requests
 
@@ -89,6 +101,30 @@ ONBOARDING = True
 TASK_CENTER = True
 WINTER_EVENT = True
 ACTIVE_CHAT = os.environ.get("RACCOON_ACTIVE_CHAT", "").strip().lower() in ("1", "true", "on", "yes")
+BROWSER_CLAIM = os.environ.get("RACCOON_BROWSER_CLAIM", "").strip().lower() not in ("0", "false", "off", "no")
+BROWSER_CLAIM_TIMEOUT = 90
+BROWSER_CLAIM_PATH = "/work/home"
+DAILY_CLAIM_PREPARE_PATH = "/api/web/points/v2/daily-claim/prepare"
+DAILY_CLAIM_PATH = "/api/web/points/v2/daily-claim"
+CAPTCHA_SCENE_ID = "1pkmy0x3"
+CAPTCHA_PREFIX = "hk1r5l"
+CAPTCHA_SDK_URL = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"
+BROWSER_UA_FALLBACK = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/131.0.0.0 Safari/537.36")
+BROWSER_LAUNCH_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disable-features=CalculateNativeWinOcclusion",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--lang=zh-CN",
+]
+DAILY_CLAIM_ALREADY = 1000204
+DAILY_CLAIM_CAPTCHA_INVALID = 1000201
+DAILY_CLAIM_PROCESSING = 1000205
 
 BEIJING = timezone(timedelta(hours=8))
 DAILY_GRANT = "daily_grant"
@@ -212,7 +248,51 @@ def trigger_daily(token, credentials=None):
     return {
         "popups": data.get("point_grant_popups"),
         "toast": data.get("point_grant_toast"),
+        "daily_point_claim": parse_daily_point_claim(data),
     }
+
+
+def parse_daily_point_claim(data):
+    """解析 setting_info.daily_point_claim（enabled / status / points / business_date_timestamp）。"""
+    raw = data.get("daily_point_claim") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {"enabled": False, "status": "", "points": 0,
+                "business_date_timestamp": None}
+    status = raw.get("status")
+    status = status.strip().lower() if isinstance(status, str) else ""
+    points = positive_number(raw.get("points"))
+    stamp = raw.get("business_date_timestamp")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        stamp = None
+    return {
+        "enabled": raw.get("enabled") is True,
+        "status": status,
+        "points": int(points) if points else 0,
+        "business_date_timestamp": int(stamp) if stamp is not None else None,
+    }
+
+
+def prepare_daily_claim(token, credentials=None):
+    """POST /api/web/points/v2/daily-claim/prepare，返回 claim_token 等。"""
+    headers = desktop_headers(token, credentials)
+    headers["X-Raccoon-Language"] = "zh"
+    resp = request("POST", ORIGIN + DAILY_CLAIM_PREPARE_PATH,
+                   headers=headers, body={})
+    payload = json_of(resp)
+    if resp.status_code in (401, 403) or payload.get("code") == 200003:
+        raise AuthExpired("登录状态失效，请重新登录（或用 refresh_token 自动续期）")
+    code = payload.get("code")
+    if code == DAILY_CLAIM_ALREADY:
+        return {"already_claimed": True}
+    if resp.status_code != 200:
+        raise RuntimeError("daily-claim/prepare 返回 HTTP %s" % resp.status_code)
+    if isinstance(code, int) and code not in (0, 200):
+        raise RuntimeError(payload.get("message") or
+                           ("daily-claim/prepare 返回 code=%s" % code))
+    data = unwrap_api(payload)
+    if not isinstance(data, dict) or not data.get("claim_token"):
+        raise RuntimeError("daily-claim/prepare 响应缺少 claim_token")
+    return data
 
 
 def visit_page(token, credentials=None):
@@ -396,6 +476,508 @@ def checkin_result(items, started, now=None):
     }
 
 
+# ---------- 每日积分领取（阿里云验证码，浏览器流程） ----------
+
+
+def load_sync_playwright():
+    """延迟导入 playwright；未安装时由调用方降级处理。"""
+    from playwright.sync_api import sync_playwright
+    return sync_playwright
+
+
+def find_browser_executable():
+    """优先使用系统 chromium / google-chrome；找不到时回退 playwright 自带浏览器。"""
+    candidates = [
+        os.environ.get("RACCOON_BROWSER_PATH", "").strip(),
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/snap/bin/chromium",
+        shutil.which("chromium") or "",
+        shutil.which("google-chrome") or "",
+        shutil.which("chromium-browser") or "",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return ""
+
+
+def normalize_browser_ua(user_agent):
+    """把 HeadlessChrome 标记替换成 Chrome，避免 UA 暴露无头模式。"""
+    ua = str(user_agent or "").replace("HeadlessChrome/", "Chrome/")
+    return ua or BROWSER_UA_FALLBACK
+
+
+def cookie_domain_for(host):
+    host = (host or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("."):
+        return host
+    parts = host.split(".")
+    if len(parts) >= 3:
+        return "." + ".".join(parts[-2:])
+    return "." + host
+
+
+def build_browser_cookies(token, origin=None):
+    """注入登录 cookie（主站与 community 共用主域，domain=.主域 即可覆盖）。"""
+    token = strip_bearer(token)
+    host = urlparse(origin or ORIGIN).hostname or ""
+    domain = cookie_domain_for(host)
+    cookies = []
+    for name in ("raccoon_token", "xhx_token"):
+        cookie = {"name": name, "value": token, "path": "/",
+                  "secure": True, "sameSite": "Lax"}
+        if domain:
+            cookie["domain"] = domain
+        cookies.append(cookie)
+    return cookies
+
+
+_SLIDER_RECT_JS = """() => {
+  const s = document.getElementById('aliyunCaptcha-sliding-slider');
+  const w = document.getElementById('aliyunCaptcha-sliding-wrapper');
+  if (!s || !w) return null;
+  const sr = s.getBoundingClientRect();
+  const wr = w.getBoundingClientRect();
+  if (sr.width <= 0 || sr.height <= 0 || wr.width <= 0) return null;
+  if (getComputedStyle(s).display === 'none') return null;
+  return {sx: sr.x, sy: sr.y, sw: sr.width, sh: sr.height,
+          wx: wr.x, wy: wr.y, ww: wr.width, wh: wr.height};
+}"""
+
+_POPUP_TEXT_JS = """() => String((document.getElementById('aliyunCaptcha-window-popup') || {}).innerText || '')"""
+
+
+def slider_rect(page):
+    try:
+        return page.evaluate(_SLIDER_RECT_JS)
+    except Exception:
+        return None
+
+
+def popup_text(page):
+    try:
+        return page.evaluate(_POPUP_TEXT_JS) or ""
+    except Exception:
+        return ""
+
+
+def page_dom_snippet(page, limit=600):
+    try:
+        text = page.evaluate("() => (document.body && document.body.innerText) || ''")
+        return " ".join(str(text or "").split())[:limit]
+    except Exception:
+        return ""
+
+
+def warm_up_mouse(page):
+    """验证码出现前先做几次随机鼠标移动，避免轨迹过于机械。"""
+    try:
+        size = page.viewport_size or {}
+        width = size.get("width") or 1366
+        height = size.get("height") or 900
+        for _ in range(random.randint(3, 5)):
+            page.mouse.move(random.uniform(80, max(120, width - 80)),
+                            random.uniform(80, max(120, height - 80)),
+                            steps=random.randint(6, 14))
+            time.sleep(random.uniform(0.06, 0.18))
+    except Exception:
+        pass
+
+
+def drag_captcha_slider(page, rect):
+    """拟人拖动阿里云滑块到轨道最右端：位移 = 容器宽 - 滑块宽。"""
+    sx = rect["sx"] + rect["sw"] * random.uniform(0.48, 0.58)
+    sy = rect["sy"] + rect["sh"] * random.uniform(0.48, 0.58)
+    total = (rect["wx"] + rect["ww"] - rect["sw"]) - rect["sx"]
+    page.mouse.move(sx, sy)
+    time.sleep(random.uniform(0.14, 0.24))
+    page.mouse.down()
+    time.sleep(random.uniform(0.07, 0.12))
+    steps = random.randint(52, 68)
+    duration = random.uniform(0.90, 1.25)
+    for index in range(1, steps + 1):
+        ratio = index / steps
+        eased = 0.5 - 0.5 * math.cos(math.pi * ratio)
+        x = sx + total * eased + random.uniform(-0.8, 0.8)
+        y = sy + math.sin(ratio * math.pi * 3) * 1.1 + random.uniform(-0.7, 0.7)
+        page.mouse.move(x, y)
+        time.sleep(max(0.001, duration / steps * random.uniform(0.55, 1.55)))
+    for _ in range(random.randint(2, 4)):
+        page.mouse.move(sx + total + random.uniform(-0.3, 0.3),
+                        sy + random.uniform(-0.3, 0.3))
+        time.sleep(random.uniform(0.02, 0.05))
+    time.sleep(random.uniform(0.15, 0.28))
+    page.mouse.up()
+
+
+def dismiss_blocking_notices(page):
+    """点掉「我知道了」等引导遮罩，避免拦截「领取积分」按钮。"""
+    clicked = 0
+    try:
+        buttons = page.get_by_role("button", name="我知道了", exact=True)
+        total = min(buttons.count(), 4)
+    except Exception:
+        return 0
+    for index in range(total):
+        try:
+            button = buttons.nth(index)
+            if not button.is_visible():
+                continue
+            box = button.bounding_box()
+            if not box:
+                continue
+            page.mouse.click(box["x"] + box["width"] / 2,
+                             box["y"] + box["height"] / 2)
+            page.wait_for_timeout(450)
+            clicked += 1
+        except Exception:
+            continue
+    return clicked
+
+
+def click_claim_button(page, button):
+    """用真实鼠标事件点击「领取积分」。"""
+    for _ in range(3):
+        try:
+            target = button.first
+            target.scroll_into_view_if_needed(timeout=2000)
+            box = target.bounding_box()
+            if box and box["width"] > 0 and box["height"] > 0:
+                x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
+                y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+                page.mouse.move(x - random.uniform(40, 120),
+                                y - random.uniform(20, 60),
+                                steps=random.randint(4, 8))
+                page.wait_for_timeout(random.randint(60, 140))
+                page.mouse.move(x, y, steps=random.randint(4, 9))
+                page.wait_for_timeout(random.randint(50, 110))
+                page.mouse.down()
+                page.wait_for_timeout(random.randint(40, 90))
+                page.mouse.up()
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(400)
+    return False
+
+
+def try_click_refresh(page):
+    """滑块验证失败后点阿里云刷新按钮换一题。"""
+    try:
+        refresh = page.locator("#aliyunCaptcha-sliding-refresh")
+        if refresh.is_visible():
+            box = refresh.bounding_box()
+            if box:
+                page.mouse.click(box["x"] + box["width"] / 2,
+                                 box["y"] + box["height"] / 2)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def interpret_daily_claim_response(code, data=None, biz_code="", message=""):
+    """把 daily-claim 响应码归一成 ok / status / message。"""
+    data = data if isinstance(data, dict) else {}
+    try:
+        code = int(code)
+    except Exception:
+        code = None
+    if code == 0:
+        granted = positive_number(data.get("granted_points")) or 0
+        if data.get("status") == "claimed" or granted:
+            return {"ok": True, "status": "claimed", "granted_points": int(granted),
+                    "message": "浏览器领取成功"}
+        return {"ok": False, "status": "failed",
+                "message": "daily-claim 返回成功但状态异常：%s" % (data.get("status") or "unknown")}
+    if code == DAILY_CLAIM_ALREADY:
+        return {"ok": True, "status": "already_claimed", "granted_points": 0,
+                "message": "今日每日积分已领"}
+    if code == DAILY_CLAIM_PROCESSING:
+        return {"ok": False, "status": "processing", "granted_points": 0,
+                "message": "每日积分领取处理中，请稍后核对"}
+    if code == DAILY_CLAIM_CAPTCHA_INVALID:
+        return {"ok": False, "status": "captcha_invalid", "granted_points": 0,
+                "message": "阿里云滑块验证未通过（1000201），请稍后重试或手动领取"}
+    if code == 1000202:
+        return {"ok": False, "status": "captcha_unavailable", "granted_points": 0,
+                "message": "验证码服务不可用（1000202）"}
+    if code in (1000203, 1000207):
+        return {"ok": False, "status": "expired", "granted_points": 0,
+                "message": "领取凭证无效或已过期（%s）" % code}
+    if code == 1000206:
+        return {"ok": False, "status": "failed", "granted_points": 0,
+                "message": "每日积分领取失败（1000206）"}
+    return {"ok": False, "status": "failed", "granted_points": 0,
+            "message": "每日积分领取失败：%s %s" % (biz_code or "", message or "")}
+
+
+def claim_daily_with_browser(token, credentials=None, timeout=None, origin=None):
+    """打开官网工作台 → 点「领取积分」→ 拖阿里云滑块 → 页面自己提交 daily-claim。
+
+    返回 dict：ok / status / code / biz_code / message / granted_points / drags / responses。
+    """
+    timeout = BROWSER_CLAIM_TIMEOUT if timeout is None else timeout
+    site = (origin or ORIGIN).rstrip("/")
+    token = strip_bearer(token)
+    result = {"ok": False, "status": "failed", "code": None, "biz_code": "",
+              "message": "", "granted_points": 0, "drags": 0,
+              "responses": [], "error": ""}
+    try:
+        sync_playwright = load_sync_playwright()
+    except Exception as error:
+        result.update(
+            status="unavailable",
+            message="未安装 playwright，跳过浏览器领取"
+                    "（pip install playwright && playwright install chromium）",
+            error=str(error)[:200])
+        return result
+    try:
+        with sync_playwright() as playwright:
+            launch_kwargs = {"headless": True, "args": list(BROWSER_LAUNCH_ARGS)}
+            executable = find_browser_executable()
+            if executable:
+                launch_kwargs["executable_path"] = executable
+            try:
+                browser = playwright.chromium.launch(**launch_kwargs)
+            except Exception as error:
+                result.update(
+                    status="unavailable",
+                    message="Chromium 启动失败，跳过浏览器领取：%s" % str(error)[:160],
+                    error=str(error)[:300])
+                return result
+            try:
+                return _run_browser_claim(browser, token, site, timeout, result)
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+    except Exception as error:
+        result.update(status="failed",
+                      message="浏览器领取异常：%s" % str(error)[:200],
+                      error=str(error)[:300])
+        return result
+
+
+def _run_browser_claim(browser, token, site, timeout, result):
+    probe = browser.new_page()
+    try:
+        user_agent = normalize_browser_ua(probe.evaluate("navigator.userAgent"))
+    except Exception:
+        user_agent = BROWSER_UA_FALLBACK
+    finally:
+        try:
+            probe.close()
+        except Exception:
+            pass
+    context = browser.new_context(
+        locale="zh-CN", timezone_id="Asia/Shanghai",
+        viewport={"width": 1366, "height": 900}, user_agent=user_agent)
+    context.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+    context.add_cookies(build_browser_cookies(token, site))
+    page = context.new_page()
+    page.set_default_timeout(10000)
+    responses = result["responses"]
+
+    def on_response(response):
+        try:
+            path = response.url.split("?", 1)[0]
+        except Exception:
+            return
+        if not path.endswith(DAILY_CLAIM_PATH):
+            return
+        entry = {"status": response.status, "code": None, "biz_code": "", "message": ""}
+        try:
+            payload = response.json()
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict):
+            entry["code"] = payload.get("code")
+            entry["biz_code"] = payload.get("biz_code") or ""
+            entry["message"] = payload.get("message") or payload.get("details") or ""
+            data = payload.get("data")
+            if isinstance(data, dict):
+                entry["data"] = {
+                    "status": data.get("status"),
+                    "granted_points": data.get("granted_points"),
+                    "available_points": data.get("available_points"),
+                    "points": data.get("points"),
+                }
+        responses.append(entry)
+
+    page.on("response", on_response)
+    try:
+        page.goto(site + BROWSER_CLAIM_PATH, wait_until="domcontentloaded", timeout=45000)
+    except Exception as error:
+        result.update(status="failed",
+                      message="打开官网工作台失败：%s" % str(error)[:160],
+                      error=str(error)[:300])
+        return result
+    page.wait_for_timeout(2500)
+    if "/login" in page.url:
+        result.update(status="auth_expired",
+                      message="浏览器被重定向到登录页，登录态可能失效")
+        return result
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    dismiss_blocking_notices(page)
+    button = page.get_by_text("领取积分", exact=True)
+    found = False
+    for _ in range(40):
+        try:
+            if button.count() > 0:
+                found = True
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(300)
+    if not found:
+        result["dom"] = page_dom_snippet(page)
+        result.update(status="no_button",
+                      message="官网工作台未找到「领取积分」按钮（可能今日已领或页面改版）")
+        return result
+    warm_up_mouse(page)
+    if not click_claim_button(page, button):
+        result["dom"] = page_dom_snippet(page)
+        result.update(status="failed", message="点击「领取积分」按钮失败")
+        return result
+
+    deadline = time.time() + max(5, timeout)
+    drags = 0
+    refresh_used = 0
+    captcha_retry = 0
+    retry_after_count = None
+    retry_started_at = None
+    last_drag_at = 0.0
+
+    def claim_entries():
+        return [entry for entry in responses if entry.get("code") is not None]
+
+    def settled():
+        entries = claim_entries()
+        if not entries:
+            return False
+        return entries[-1].get("code") in (0, DAILY_CLAIM_ALREADY, DAILY_CLAIM_PROCESSING)
+
+    while time.time() < deadline:
+        page.wait_for_timeout(300)
+        if settled():
+            break
+        entries = claim_entries()
+        if entries:
+            code = entries[-1].get("code")
+            if code == DAILY_CLAIM_CAPTCHA_INVALID:
+                if captcha_retry < 1:
+                    captcha_retry += 1
+                    retry_after_count = len(entries)
+                    retry_started_at = time.time()
+                    waited = 0
+                    while (time.time() < deadline and waited < 12000
+                           and not slider_rect(page)):
+                        page.wait_for_timeout(400)
+                        waited += 400
+                    if not slider_rect(page):
+                        try_click_refresh(page)
+                    last_drag_at = 0.0
+                    continue
+                if (len(entries) > (retry_after_count or 0)
+                        or (retry_started_at and time.time() - retry_started_at > 15)):
+                    break
+            if code in (1000202, 1000203, 1000206, 1000207):
+                break
+        rect = slider_rect(page)
+        if rect and time.time() - last_drag_at > 2.5 and drags < 3:
+            page.wait_for_timeout(600)
+            rect = slider_rect(page) or rect
+            drag_captcha_slider(page, rect)
+            drags += 1
+            last_drag_at = time.time()
+            for _ in range(20):
+                page.wait_for_timeout(450)
+                if claim_entries():
+                    break
+                if "验证失败" in popup_text(page):
+                    break
+            if claim_entries():
+                continue
+            if "验证失败" in popup_text(page):
+                if refresh_used < 2 and try_click_refresh(page):
+                    refresh_used += 1
+                    page.wait_for_timeout(800)
+                else:
+                    page.wait_for_timeout(600)
+
+    result["drags"] = drags
+    entries = claim_entries()
+    if not entries:
+        result["dom"] = page_dom_snippet(page)
+        result.update(
+            status="timeout",
+            message="浏览器领取超时（%ss）：未收到 daily-claim 响应，请稍后重试或手动领取" % timeout)
+        return result
+    last = entries[-1]
+    data = last.get("data") if isinstance(last.get("data"), dict) else {}
+    outcome = interpret_daily_claim_response(
+        last.get("code"), data, last.get("biz_code") or "", last.get("message") or "")
+    result.update(outcome)
+    result["code"] = last.get("code")
+    result["biz_code"] = last.get("biz_code") or ""
+    return result
+
+
+def handle_daily_point_claim(account, daily_claim):
+    """按 setting_info.daily_point_claim 处理今日领取；返回 (ok, message, result) 或 None。"""
+    if not isinstance(daily_claim, dict) or daily_claim.get("enabled") is not True:
+        return None
+    status = str(daily_claim.get("status") or "").strip().lower()
+    points = daily_claim.get("points") or 0
+    if status == "claimed":
+        message = "今日每日积分已领" + (("（%d 积分）" % points) if points else "")
+        return True, message, {"ok": True, "status": "already_claimed",
+                               "granted_points": 0, "message": message}
+    if status != "claimable":
+        if not status:
+            return None
+        return False, "每日积分当前状态：%s" % status, {
+            "ok": False, "status": status, "granted_points": 0,
+            "message": "每日积分当前状态：%s" % status}
+    if not BROWSER_CLAIM:
+        message = "今日每日积分待领取（需浏览器过验证码；已用 --no-browser-claim 跳过）"
+        return False, message, {"ok": False, "status": "skipped",
+                                "granted_points": 0, "message": message}
+    result = claim_daily_with_browser(account["token"], account)
+    message = result.get("message") or ""
+    if result.get("status") == "unavailable":
+        log("   ℹ️ 浏览器领取不可用：%s" % message)
+    return bool(result.get("ok")), message, result
+
+
+def verify_daily_claim(token, credentials=None, now=None):
+    """领取后回读 setting_info / 余额 / 账单核对。"""
+    settings = trigger_daily(token, credentials)
+    claim = settings.get("daily_point_claim") or {}
+    items = bill_items(token, credentials)
+    balance = account_balance(token, credentials)
+    today_grant = pick_today_grant(items, now)
+    active = pick_active_grants(items, now)
+    return {
+        "claim": claim,
+        "balance": balance.get("available_points"),
+        "today_grant": today_grant,
+        "active_grants": len(active),
+        "claimed": claim.get("status") == "claimed" or today_grant is not None,
+    }
+
+
 def fetch_task_center(token, credentials=None):
     """积分任务页（/events/tasks）：新人任务 / 受邀专属任务 / 邀请信息。"""
     response = request("GET", ORIGIN + TASKS_PATH, headers=desktop_headers(token, credentials),
@@ -569,6 +1151,7 @@ def run_winter_event(token):
 
 def do_checkin(account):
     started = time.time()
+    daily_claim = None
     if not QUERY_ONLY:
         try:
             call_with_auth(account, lambda acc: visit_page(acc["token"], acc))
@@ -577,10 +1160,58 @@ def do_checkin(account):
         except Exception as error:
             log("   ⚠️ 页面访问失败，继续核对每日积分: %s" % error)
         call_with_auth(account, lambda acc: account_balance(acc["token"], acc))
+        try:
+            settings = call_with_auth(account, lambda acc: trigger_daily(acc["token"], acc))
+            daily_claim = settings.get("daily_point_claim")
+        except AuthExpired:
+            raise
+        except Exception as error:
+            log("   ⚠️ 每日积分领取状态读取失败，继续按账单核对: %s" % error)
+
+    daily_ok = False
+    daily_message = ""
+    daily_result = None
+    if not QUERY_ONLY and daily_claim is not None:
+        try:
+            handled = handle_daily_point_claim(account, daily_claim)
+        except AuthExpired:
+            raise
+        except Exception as error:
+            handled = (False, "每日积分浏览器领取异常：%s" % error, None)
+        if handled is not None:
+            daily_ok, daily_message, daily_result = handled
+            log("   ℹ️ %s" % daily_message)
+            if (str(daily_claim.get("status") or "").lower() == "claimable"
+                    and daily_result
+                    and daily_result.get("status") in (
+                        "claimed", "already_claimed", "processing")):
+                try:
+                    verified = verify_daily_claim(account["token"], account)
+                    daily_result["verify"] = verified
+                    if verified.get("claimed"):
+                        daily_ok = True
+                    log("   🔎 领取回读：status=%s daily_grant=%s 余额=%s" % (
+                        verified.get("claim", {}).get("status"),
+                        "有" if verified.get("today_grant") else "无",
+                        verified.get("balance")))
+                except Exception as error:
+                    log("   ⚠️ 领取后回读核对失败: %s" % error)
 
     items = call_with_auth(account, lambda acc: bill_items(acc["token"], acc))
     decision = checkin_result(items, started)
     parts = [decision["message"]]
+    if daily_ok and not decision["ok"]:
+        points = int((daily_result or {}).get("granted_points") or
+                     (daily_claim or {}).get("points") or 0)
+        if (daily_result or {}).get("status") == "claimed":
+            parts = [("每日积分 +%d（浏览器领取成功）" % points) if points
+                     else "每日积分领取成功"]
+        elif daily_message:
+            parts = [daily_message]
+        else:
+            parts = ["每日积分已领取"]
+    elif daily_message:
+        parts.append(daily_message)
 
     if not QUERY_ONLY and ONBOARDING:
         try:
@@ -624,7 +1255,7 @@ def do_checkin(account):
             parts.append("21天打卡：" + ("；".join(bits) if bits else "暂无进度"))
         except Exception as error:
             parts.append("21天打卡异常：%s" % error)
-    return decision["ok"], "；".join(parts)
+    return decision["ok"] or daily_ok, "；".join(parts)
 
 
 # ---------- 推送 ----------
@@ -1015,7 +1646,7 @@ def claim_onboarding(account):
 
 
 def main():
-    global ONLY, QUERY_ONLY, NO_NOTIFY, ONBOARDING, TASK_CENTER, WINTER_EVENT, ACTIVE_CHAT
+    global ONLY, QUERY_ONLY, NO_NOTIFY, ONBOARDING, TASK_CENTER, WINTER_EVENT, ACTIVE_CHAT, BROWSER_CLAIM
     args = sys.argv[1:]
     if "--query" in args:
         QUERY_ONLY = True
@@ -1029,6 +1660,8 @@ def main():
         WINTER_EVENT = False
     if "--active-chat" in args:
         ACTIVE_CHAT = True
+    if "--no-browser-claim" in args:
+        BROWSER_CLAIM = False
     if "--only" in args:
         try:
             ONLY = int(args[args.index("--only") + 1])

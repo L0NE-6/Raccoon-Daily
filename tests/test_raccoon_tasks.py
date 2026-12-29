@@ -129,6 +129,7 @@ class RaccoonTaskTests(unittest.TestCase):
                 mock.patch.object(rc, "TASK_CENTER", True), \
                 mock.patch.object(rc, "WINTER_EVENT", True), \
                 mock.patch.object(rc, "ACTIVE_CHAT", True), \
+                mock.patch.object(rc, "trigger_daily", return_value={"daily_point_claim": None}), \
                 mock.patch.object(rc, "call_with_auth", side_effect=fake_call), \
                 mock.patch.object(rc, "visit_page", side_effect=lambda *_: calls.append("visit")), \
                 mock.patch.object(rc, "account_balance", return_value={"available_points": 300}), \

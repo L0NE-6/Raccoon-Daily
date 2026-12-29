@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.3.0（2026-12-29）
+
+- 适配 2026-12-09 起「每日 300 积分手动领取 + 阿里云验证码」：`GET /api/web/office/v3/setting_info` 解析 `data.daily_point_claim`（`enabled` / `status` / `points` / `business_date_timestamp`）。
+- 新增 `prepare_daily_claim()`（`POST /api/web/points/v2/daily-claim/prepare`）与浏览器领取流程 `claim_daily_with_browser()`：playwright 启动系统 Chromium / Google Chrome（headless，UA 去掉 `HeadlessChrome`，启用 4 个防后台节流开关），注入登录 cookie 打开 `/work/home`，用真实鼠标事件点击「领取积分」，等阿里云滑块出现后按拟人轨迹拖到轨道最右端；页面在 `captchaVerifyCallback` 内直接提交 `daily-claim`，脚本监听响应并处理 `1000201/1000202/1000203/1000204/1000205/1000206/1000207`（`1000201` 重试 1 次、`1000204` 视为今日已领、超时 90 秒优雅失败）。
+- 领取后回读 `setting_info` / `balance` / `bills` 对账（`status=claimed` 或出现今日 `daily_grant`）。
+- `do_checkin` 集成：`status=claimable` 走浏览器领取；`status=claimed` 直接记「今日每日积分已领」；保留原 `bills`/`daily_grant` 判断兼容旧账号；`--no-browser-claim`（或 `RACCOON_BROWSER_CLAIM=0`）可跳过浏览器流程；playwright 缺失时仅日志提示、不崩溃。
+- `requirements.txt` 增加 playwright 可选依赖注释；新增 19 项单测（共 49 项全绿）。
+
 ## v1.2.0（2026-12-18）
 
 - 新增积分任务页回读（`/api/web/points/v1/tasks`）：新人任务 / 受邀任务 / 邀请码。

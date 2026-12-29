@@ -136,6 +136,7 @@ class CheckinFlowTests(unittest.TestCase):
                 mock.patch.object(rc, "WINTER_EVENT", False), \
                 mock.patch.object(rc, "call_with_auth", side_effect=fake_call), \
                 mock.patch.object(rc, "visit_page", side_effect=lambda *_: calls.append("visit")), \
+                mock.patch.object(rc, "trigger_daily", return_value={"daily_point_claim": None}), \
                 mock.patch.object(rc, "account_balance", side_effect=lambda *_: calls.append("balance")), \
                 mock.patch.object(rc, "bill_items", side_effect=lambda *_: calls.append("bills") or []), \
                 mock.patch.object(rc, "checkin_result", return_value={
@@ -152,6 +153,7 @@ class CheckinFlowTests(unittest.TestCase):
                 mock.patch.object(rc, "WINTER_EVENT", False), \
                 mock.patch.object(rc, "call_with_auth", side_effect=lambda _a, fn: fn(self.account())), \
                 mock.patch.object(rc, "visit_page", side_effect=RuntimeError("visit failed")), \
+                mock.patch.object(rc, "trigger_daily", return_value={"daily_point_claim": None}), \
                 mock.patch.object(rc, "account_balance", return_value={"available_points": 300}), \
                 mock.patch.object(rc, "bill_items", return_value=[]), \
                 mock.patch.object(rc, "checkin_result", return_value={

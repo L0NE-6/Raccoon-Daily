@@ -6,13 +6,13 @@
 
 **小浣熊每日积分 · 微信扫码登录 · 单文件青龙脚本 · 多账号**
 
-> 当前版本：**v1.2.0**（2026-12-18） · 认证方式：登录 JWT + Refresh Token · 新增 21 天打卡挑战 + 每周转盘抽奖
+> 当前版本：**v1.3.0**（2026-12-29） · 认证方式：登录 JWT + Refresh Token · 新增每日 300 积分领取（浏览器过阿里云验证码）
 
 **[简体中文](README.md)** · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
 每日积分 · 新手奖励 · 账单回读 · Token 续期 · 多账号 · 青龙 · Actions
 
-<img src="https://img.shields.io/badge/Version-v1.2.0-2ea44f?style=for-the-badge&logo=github" alt="Version v1.2.0" />
+<img src="https://img.shields.io/badge/Version-v1.3.0-2ea44f?style=for-the-badge&logo=github" alt="Version v1.3.0" />
 <img src="https://img.shields.io/github/stars/L0NE-6/Raccoon-Daily?style=for-the-badge&label=Stars&color=FFC75F&logo=github" alt="Stars" />
 <img src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.8+" />
 <img src="https://img.shields.io/badge/Qinglong-ready-4EAA25?style=for-the-badge" alt="Qinglong" />
@@ -51,12 +51,12 @@
 
 | 维度 | 说明 |
 | :--- | :--- |
-| **做什么** | 页面访问延期每日积分，核对 daily_grant、到期时间与余额，并补领首次电脑端 / 手机端登录奖励。 |
+| **做什么** | 页面访问延期每日积分，核对 daily_grant、到期时间与余额，领取每日 300 积分（阿里云滑块验证码），并补领首次电脑端 / 手机端登录奖励。 |
 | **输入** | `RACCOON_TOKENS`；个人账号推荐 `备注\|token\|refresh_token`，组织账号可使用 `备注\|token\|refresh_token\|office_identity`。 |
-| **输出** | 今日积分入账结果、新手奖励状态、分账号日志和可选推送。 |
+| **输出** | 今日积分入账结果、每日积分领取状态、新手奖励状态、分账号日志和可选推送。 |
 | **部署** | 青龙面板、本地定时任务、GitHub Actions。 |
-| **依赖** | Python 3.8+；主流程仅需 `requests`，扫码模式可选 `qrcode`。 |
-| **成功判据** | 今日 daily_grant，或仍存在未过期且未清零的 daily_grant；01:30 前账单未同步时保留重跑提示。 |
+| **依赖** | Python 3.8+；主流程仅需 `requests`，扫码模式可选 `qrcode`；每日积分领取需可选依赖 `playwright` + 系统 Chromium / Google Chrome。 |
+| **成功判据** | `setting_info.daily_point_claim.status=claimed`、今日 `daily_grant`，或仍存在未过期且未清零的 daily_grant；01:30 前账单未同步时保留重跑提示。 |
 
 ---
 
@@ -65,7 +65,7 @@
 
 ### ✨ 这是什么
 
-小浣熊每日积分领取：网页 user_info 访问 → 余额核对 → 拉最近 60 条账单核对 daily_grant → 自动补领首次电脑端 / 手机端登录奖励（各一次性）。今日没有新流水但仍有未过期积分时按可用额度确认；凌晨账单同步未完成时提示 01:30 后重跑，不虚报、不重复领。
+小浣熊每日积分领取：网页 user_info 访问 → 余额核对 → 拉最近 60 条账单核对 daily_grant → 读取 `daily_point_claim`，待领取时用浏览器过阿里云滑块完成 daily-claim → 自动补领首次电脑端 / 手机端登录奖励（各一次性）。今日没有新流水但仍有未过期积分时按可用额度确认；凌晨账单同步未完成时提示 01:30 后重跑，不虚报、不重复领。
 
 > 🎯 一句话：**配好 Token，剩下的交给它。**
 >
@@ -76,6 +76,7 @@
 核心特性：
 
 - ✅ **签到 + 新手奖励**：每日发放、账单核对，另自动补领首次电脑端 / 手机端登录奖励（各一次性，本机台账防重复）
+- 🎯 **每日积分领取（阿里云验证码）**：`daily_point_claim.status=claimable` 时用 playwright 打开官网工作台，真实鼠标点击「领取积分」并拖动阿里云滑块，页面自行提交 `daily-claim`；`--no-browser-claim` 可跳过，未装 playwright 时仅提示不崩溃
 - 🧾 **账单为准**：只认 `daily_grant`；未过期旧额度可确认已签，过期、缺失到期时间或已被 `daily_expire` 清零的积分不算
 - 🕐 **北京时间口径**：账单「今日入账」按 UTC+8 切日，非中国时区部署也一致
 - 🔐 **微信扫码登录**：电脑上出二维码，微信扫一次即得 Token + 续期凭据（旧版网页授权保留）
@@ -89,16 +90,21 @@
 ### 每日积分链
 
 ```text
-GET /api/web/auth/v1/user_info
-GET /api/web/points/v1/balance
-GET /api/web/points/v2/bills?paging.limit=60&type=income
+GET  /api/web/auth/v1/user_info
+GET  /api/web/points/v1/balance
+GET  /api/web/points/v2/bills?paging.limit=60&type=income
+GET  /api/web/office/v3/setting_info              # data.daily_point_claim
+POST /api/web/points/v2/daily-claim/prepare        # body {}
+POST /api/web/points/v2/daily-claim                # {claim_token, captcha_param}（需阿里云验证码）
 ```
 
 基础站点为 `https://xiaohuanxiong.com`。桌面端与移动端新手奖励使用不同 grant 路径。
 
+每日积分领取（2026-12-09 起）：`setting_info.daily_point_claim` 为 `claimable` 时，脚本用 playwright 打开官网工作台 `/work/home`（注入登录 cookie），用真实鼠标点击页面上的「领取积分」按钮；官方阿里云验证码 SDK 弹出滑块后，按拟人轨迹拖到轨道最右端，页面在 `captchaVerifyCallback` 内立刻把 `captcha_param` 连同 `claim_token` 提交到 `daily-claim`。领取成功后回读 `setting_info` / `balance` / `bills` 对账；`1000204` 视为今日已领，`1000201` 重试一次，`1000205` 提示稍后核对，超时 90 秒优雅失败。
+
 ### 回读
 
-账单只认 `daily_grant`、到期时间与清零配对。签到成功以可用每日积分入账为准，不以某一步 HTTP 200 为准。
+账单只认 `daily_grant`、到期时间与清零配对。签到成功以 `daily_point_claim.status=claimed`、今日 `daily_grant` 或可用每日积分入账为准，不以某一步 HTTP 200 为准。
 
 ---
 
@@ -111,6 +117,8 @@ GET /api/web/points/v2/bills?paging.limit=60&type=income
 | `RACCOON_TOKEN_FILE` | 否 | 续期缓存路径 |
 | `RACCOON_STATE_FILE` | 否 | 新手奖励台账路径 |
 | `RACCOON_MAIN_SITE_URL` | 否 | 站点基址覆盖 |
+| `RACCOON_BROWSER_CLAIM` | 否 | 设为 `0` / `false` / `off` 时跳过每日积分浏览器领取（同 `--no-browser-claim`） |
+| `RACCOON_BROWSER_PATH` | 否 | 指定 Chromium / Chrome 可执行文件路径（默认自动探测系统浏览器） |
 
 Access Token 寿命较短，推荐同时提供 refresh token。组织账号必须使用显式组织身份，不能从备注猜测。
 
@@ -204,6 +212,8 @@ python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动�
 | `RACCOON_STATE_FILE` | 文件路径（可选） | 新手奖励台账，默认脚本同目录 `raccoon_onboarding.json` |
 | `RACCOON_TOKEN_FILE` | 文件路径（可选） | 续期缓存，默认脚本同目录 `raccoon_tokens.json` |
 | `RACCOON_TOKENS` | `token` / `备注\|token` / `备注\|token\|refresh_token` / `备注\|token\|refresh_token\|office_identity` | 多账号换行或 `&`；第四段为可选组织身份，**带 refresh_token 才能自动续期** |
+| `RACCOON_BROWSER_CLAIM` | 开关（可选） | 设为 `0` / `false` / `off` 跳过每日积分浏览器领取 |
+| `RACCOON_BROWSER_PATH` | 文件路径（可选） | 指定 Chromium / Chrome 可执行文件路径 |
 
 旧的一段、两段、三段格式继续兼容；第四段不带时按个人身份处理，不会发送 `X-Org-Code`。组织身份只从登录工具产出的 `officeIdentity` / `office_identity` 可信字段读取。
 ### ⌨️ 命令行参数
@@ -214,6 +224,7 @@ python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动�
 | `--skip-onboarding` | 只做每日签到，不碰新手奖励 |
 | `--only 2` | 只跑第 2 个账号 |
 | `--no-notify` | 关闭推送 |
+| `--no-browser-claim` | 跳过每日积分浏览器领取（不做阿里云验证码，只提示待领取） |
 
 ---
 
@@ -223,6 +234,10 @@ python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动�
 | 状态 | 含义 |
 | :--- | :--- |
 | `daily_grant` 入账 | 当日成功 |
+| `daily_point_claim.status=claimed` | 今日每日积分已领 |
+| `daily-claim` 1000204 | 今日已领 |
+| `daily-claim` 1000201 | 阿里云滑块验证未通过，稍后重试或手动领取 |
+| `daily-claim` 1000205 | 领取处理中，稍后核对 |
 | 今日未见积分入账 | 可能已领、账单延迟或未满足条件 |
 | 401 | 登录失效 |
 | 续期失败 | 需要重新扫码登录 |
@@ -233,7 +248,7 @@ python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动�
 <a id="success"></a>
 ## ✅ 成功判据
 
-服务端余额与收入账单可核对到当日 `daily_grant`，且到期与清零字段一致时才算成功。
+服务端 `setting_info.daily_point_claim.status=claimed`、余额与收入账单可核对到当日 `daily_grant`，且到期与清零字段一致时才算成功。浏览器领取成功后回读 `setting_info` / `balance` / `bills` 对账。
 
 ### 📊 运行效果示例
 
@@ -254,6 +269,14 @@ python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动�
 - 不自动处理：`first_payment`（需真实付费）、邀请新用户、每日打卡本体（需桌面端完成当日案例）、AI 出道赛投稿。
 - 开关：`--skip-tasks` / `RACCOON_TASKS=off` 关闭任务中心；`RACCOON_COMMUNITY_URL` / `RACCOON_WINTER_ACTIVITY` 可覆盖活动地址。
 
+## 🎯 每日积分领取（阿里云验证码）
+
+- `GET /api/web/office/v3/setting_info` → `data.daily_point_claim = {enabled, status, points, business_date_timestamp}`。
+- `status=claimable`：用 playwright 启动系统 Chromium / Google Chrome（headless；UA 去掉 `HeadlessChrome`；启用 4 个防后台节流开关），注入登录 cookie 打开 `https://xiaohuanxiong.com/work/home`，用真实鼠标点击「领取积分」按钮；等阿里云滑块出现后按拟人轨迹拖到轨道最右端；页面在 `captchaVerifyCallback` 内直接提交 `daily-claim`（`claim_token` + `captcha_param`），脚本监听响应并回读对账。
+- 错误码：`1000201` 验证码无效（重试一次）、`1000202` 组件不可用、`1000203/1000207` 过期、`1000204` 今日已领、`1000205` 处理中、`1000206` 失败；超时 90 秒优雅失败。
+- 依赖：`pip install playwright`，并准备系统 Chromium / Google Chrome（或 `playwright install chromium`）；未安装时只打印提示、不影响其它任务。`--no-browser-claim` / `RACCOON_BROWSER_CLAIM=0` 可跳过浏览器流程。
+- `status=claimed`：直接记「今日每日积分已领」；旧账号仍保留 `bills` 的 `daily_grant` 判断兼容。
+
 ## 🧪 测试
 
 ```powershell
@@ -262,7 +285,7 @@ python -m unittest discover -s tests -v
 python -m py_compile raccoon_daily.py raccoon_login.py
 ```
 
-测试覆盖签到、账单解析、组织身份与续期回归。
+测试覆盖签到、账单解析、组织身份与续期回归、每日积分 `daily_point_claim` 解析、浏览器领取触发/跳过、1000204/1000201 错误处理与 playwright 缺失降级。
 
 ---
 
@@ -325,11 +348,11 @@ Raccoon-Daily/
 <a id="release"></a>
 ## 📦 版本与发布
 
-当前标签为 `v1.2.0`。发布包不得包含 `raccoon_tokens.json`、新手奖励台账或账号导出文件。
+当前标签为 `v1.3.0`。发布包不得包含 `raccoon_tokens.json`、新手奖励台账或账号导出文件。
 
 ### 📦 版本与发布
 
-- 当前发布版：`v1.1.1`（2026-11-10）。
+- 当前发布版：`v1.3.0`（2026-12-29）。
 - 每次更新单独发一个 Release，历史版本保留可下载。
 - 每个 Release 附带：完整包 zip + 各脚本单文件 + `SHA256SUMS.txt`。
 - 下载页：<https://github.com/L0NE-6/Raccoon-Daily/releases>
