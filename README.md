@@ -6,13 +6,13 @@
 
 **小浣熊每日积分 · 微信扫码登录 · 单文件青龙脚本 · 多账号**
 
-> 当前版本：**v1.3.0**（2026-12-29） · 认证方式：登录 JWT + Refresh Token · 新增每日 300 积分领取（浏览器过阿里云验证码）
+> 当前版本：**v1.3.1**（2026-12-31） · 认证方式：IAM 微信扫码登录（服务端下发 code）+ JWT · 修复官方改版后的扫码登录失效
 
 **[简体中文](README.md)** · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
 每日积分 · 新手奖励 · 账单回读 · Token 续期 · 多账号 · 青龙 · Actions
 
-<img src="https://img.shields.io/badge/Version-v1.3.0-2ea44f?style=for-the-badge&logo=github" alt="Version v1.3.0" />
+<img src="https://img.shields.io/badge/Version-v1.3.1-2ea44f?style=for-the-badge&logo=github" alt="Version v1.3.1" />
 <img src="https://img.shields.io/github/stars/L0NE-6/Raccoon-Daily?style=for-the-badge&label=Stars&color=FFC75F&logo=github" alt="Stars" />
 <img src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.8+" />
 <img src="https://img.shields.io/badge/Qinglong-ready-4EAA25?style=for-the-badge" alt="Qinglong" />
@@ -79,7 +79,7 @@
 - 🎯 **每日积分领取（阿里云验证码）**：`daily_point_claim.status=claimable` 时用 playwright 打开官网工作台，真实鼠标点击「领取积分」并拖动阿里云滑块，页面自行提交 `daily-claim`；`--no-browser-claim` 可跳过，未装 playwright 时仅提示不崩溃
 - 🧾 **账单为准**：只认 `daily_grant`；未过期旧额度可确认已签，过期、缺失到期时间或已被 `daily_expire` 清零的积分不算
 - 🕐 **北京时间口径**：账单「今日入账」按 UTC+8 切日，非中国时区部署也一致
-- 🔐 **微信扫码登录**：电脑上出二维码，微信扫一次即得 Token + 续期凭据（旧版网页授权保留）
+- 🔐 **微信扫码登录**：电脑上出二维码，微信扫一次即得 Token（IAM 新流程，服务端下发一次性 code，token 约 30 天有效；旧版扫码 `--legacy-qr` 与网页授权 `--web` 保留）
 - 👥 **多账号** + 📢 **多渠道推送** + 🐧 **青龙 / Actions 双部署**
 
 ---
@@ -125,14 +125,15 @@ Access Token 寿命较短，推荐同时提供 refresh token。组织账号必�
 ### 🔑 获取 Token
 
 ```bash
-python raccoon_login.py            # 微信扫码（推荐）
+python raccoon_login.py            # 微信扫码（推荐，IAM 新流程）
+python raccoon_login.py --legacy-qr  # 旧版扫码流程（本地造 32 位 code）
 python raccoon_login.py --web      # 旧版网页授权（粘贴回调地址）
 python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动探测新旧路径）
 ```
 
 - **导入桌面端 auth.json**：客户端登录过即可，读取其中的 `access_token` / `refresh_token`，并在存在时保留 `officeIdentity` / `office_identity`，不弹二维码（也可在参数后传自己的路径）。自动按顺序探测 `~/.office-raccoon/agent/config/auth.json`（新版客户端）、`~/.box-agent/config/auth.json`（旧版客户端）、`%LOCALAPPDATA%` / `%APPDATA%` 下的 `office-raccoon\agent\config\auth.json`。
-- **扫码模式**：终端会显示二维码（需可选依赖 `pip install qrcode`），用微信扫一扫登录「商汤小浣熊」；也可以在命令后加 `--png qr.png` 把二维码存成图片再扫。
-- **成功后输出一行凭据**：个人账号通常为 `备注|token|refresh_token`；组织账号为 `备注|token|refresh_token|office_identity`。若没有 `refresh_token` 但带有组织身份，则输出 `备注|token||office_identity`（第三段留空）。整行填进 `RACCOON_TOKENS` 即可；带 `refresh_token` 才会自动续期（access 约 2~3 小时有效；refresh 约 30 天且会轮换，脚本自动落盘）。
+- **扫码模式（v1.3.1 新流程）**：先向 IAM 申请一次性二维码 `POST /api/iam/v1/auth/mp/qrcode`，用服务端下发的 `qrcode_code` 与 `scan_path` 拼出 `…/login/mp?code=…&appname=商汤小浣熊&source=platform`，再轮询 `POST /api/iam/v1/auth/mp/qrcode/login` 换取登录态；二维码过期/取消会自动刷新（`PUT /api/iam/v1/auth/mp/qrcode` 取消旧码）。终端会显示二维码（需可选依赖 `pip install qrcode`），用微信扫一扫登录「商汤小浣熊」；也可以在命令后加 `--png qr.png` 把二维码存成图片再扫。旧版流程（本地造 32 位 code + `login_with_qrcode_code`）保留为 `--legacy-qr`，新接口不可用时也会自动回退。
+- **成功后输出一行凭据**：新版扫码换到的 IAM access_token 有效期约 30 天（JWT `exp`），不再下发 `refresh_token`，通常输出 `备注|token`；组织账号为 `备注|token||office_identity`（第三段留空）。旧账号或 auth.json 带 `refresh_token` 时仍输出 `备注|token|refresh_token`（组织账号再带第四段），脚本会自动续期并落盘。整行填进 `RACCOON_TOKENS` 即可。
 
 > **旧版网页授权（`--web`）**：浏览器登录后把跳转到的 `office-raccoon://auth/callback?...` 完整地址粘贴回终端（若提示无法打开协议，直接复制地址栏即可）。
 
@@ -152,7 +153,7 @@ python raccoon_login.py --auth-file  # 导入桌面客户端 auth.json（自动�
 
 - **提示「今日未见积分入账」？** 可能是今天已经领过，或服务端账单延迟；`--query` 可以只查不领。
 - **授权码失效？** 授权码一次性，拿到回调地址后尽快粘贴，过期就重新发起。
-- **Token 会过期吗？** access 约 2~3 小时有效。带 `refresh_token`（新版登录工具默认输出）时脚本会自动续期、轮换结果自动落盘；没带的话过期后需重新跑登录工具。
+- **Token 会过期吗？** 新版扫码换到的 IAM access_token 有效期约 30 天（JWT `exp`），到期重跑登录工具即可；带 `refresh_token` 的旧账号仍会自动续期、轮换结果自动落盘。
 
 ---
 
@@ -348,11 +349,11 @@ Raccoon-Daily/
 <a id="release"></a>
 ## 📦 版本与发布
 
-当前标签为 `v1.3.0`。发布包不得包含 `raccoon_tokens.json`、新手奖励台账或账号导出文件。
+当前标签为 `v1.3.1`。发布包不得包含 `raccoon_tokens.json`、新手奖励台账或账号导出文件。
 
 ### 📦 版本与发布
 
-- 当前发布版：`v1.3.0`（2026-12-29）。
+- 当前发布版：`v1.3.1`（2026-12-31）。
 - 每次更新单独发一个 Release，历史版本保留可下载。
 - 每个 Release 附带：完整包 zip + 各脚本单文件 + `SHA256SUMS.txt`。
 - 下载页：<https://github.com/L0NE-6/Raccoon-Daily/releases>

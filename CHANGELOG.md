@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.3.1（2026-12-31）
+
+- 修复微信扫码登录失效（issue #2）：官方扫码登录已切到 IAM 流程，不再接受客户端本地生成的 32 位 code。
+- 新流程：`POST /api/iam/v1/auth/mp/qrcode` 由服务端下发一次性 `qrcode_code` 与 `scan_path`（`/login/mp`），二维码链接改为 `<站点><scan_path>?code=…&appname=商汤小浣熊&source=platform`；轮询改用 `POST /api/iam/v1/auth/mp/qrcode/login`（`pending` / `logging` / `canceled` / `success`，过期返回 `AUTH_QRCODE_EXPIRED` / HTTP 410），过期或取消时用 `PUT /api/iam/v1/auth/mp/qrcode` 取消并自动刷新二维码。
+- 扫码成功后调用 `POST /api/web/auth/v1/iam/confirm` 确认业务会话；新版 IAM access_token 有效期约 30 天（JWT `exp`），不再下发 refresh_token，输出 `备注|token`。
+- 旧版扫码流程（本地造 code + `login_with_qrcode_code`）保留为 `--legacy-qr`，新接口 404/405/501 时自动回退。
+- 新增 13 项单测（共 62 项全绿）；匿名只读实测：创建二维码返回 `qr-…` + `scan_path=/login/mp`，轮询 `pending` → 取消后 `canceled`，过期返回 `expired`。
+
 ## v1.3.0（2026-12-29）
 
 - 适配 2026-12-09 起「每日 300 积分手动领取 + 阿里云验证码」：`GET /api/web/office/v3/setting_info` 解析 `data.daily_point_claim`（`enabled` / `status` / `points` / `business_date_timestamp`）。

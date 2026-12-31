@@ -10,6 +10,7 @@
   python raccoon_login.py --png qr.png    # 扫码模式额外保存二维码图片
   python raccoon_login.py --note 主号     # 指定备注名
   python raccoon_login.py --no-verify     # 跳过登录后校验
+  python raccoon_login.py --legacy-qr     # 旧版扫码流程（本地造 32 位 code）
   python raccoon_login.py --web           # 旧版网页授权（粘贴 office-raccoon:// 回调）
   python raccoon_login.py --auth-file [路径]  # 导入桌面客户端 auth.json
                                           # 默认自动探测 ~/.office-raccoon/agent/config/auth.json（新版）
@@ -22,18 +23,22 @@
   备注|token                    # 上游没有下发 refresh_token 时
 
 说明:
-  · 扫码流程：本地生成 32 位 code → 二维码指向厂商落地页
-    `…/login/mp?code=…&appname=商汤小浣熊官网` → 每 2 秒轮询
-    `POST /api/web/auth/v1/login_with_qrcode_code` 直到 success。
+  · 扫码流程（v1.3.1 起）：向 IAM 申请一次性二维码
+    `POST /api/iam/v1/auth/mp/qrcode` → 服务端下发 qrcode_code 与 scan_path →
+    拼 `…/login/mp?code=…&appname=商汤小浣熊&source=platform` →
+    每 2 秒轮询 `POST /api/iam/v1/auth/mp/qrcode/login` 直到 success。
+  · 旧版扫码流程（本地生成 32 位 code → `/api/web/auth/v1/login_with_qrcode_code`）
+    保留为 `--legacy-qr`，新接口不可用时也会自动回退。
   · 终端里显示二维码需要可选依赖 qrcode（`pip install qrcode`）；装不了可
     用 --png 保存图片、或改用 --web 旧流程。
-  · access_token 约 2~3 小时有效，refresh_token 约 30 天且**会轮换** ——
-    请把 refresh_token 一起填进 RACCOON_TOKENS，日签脚本会自动续期。
+  · 新版扫码换到的 IAM access_token 有效期约 30 天（JWT exp），不再下发
+    refresh_token；旧账号带 refresh_token 的仍会自动续期。
 
 依赖：requests（二维码显示另需可选的 qrcode）。
 """
 import os
 import json
+import re
 import sys
 import time
 import urllib.parse
@@ -55,11 +60,19 @@ except Exception:
 
 ORIGIN = os.environ.get("RACCOON_MAIN_SITE_URL", "").strip().rstrip("/") or "https://xiaohuanxiong.com"
 AUTH_BASE = ORIGIN + "/api/web/auth/v1"
+IAM_BASE = ORIGIN + "/api/iam/v1"
+# 新版扫码（v1.3.1 起）：服务端下发 qrcode_code / scan_path，IAM 接口轮询。
+IAM_QR_PATH = "/auth/mp/qrcode"
+IAM_QR_POLL_PATH = "/auth/mp/qrcode/login"
+IAM_CONFIRM_PATH = "/iam/confirm"
+# 旧版扫码（v1.3.0 及之前）：本地造 32 位 code + 网页落地页 + login_with_qrcode_code。
 QR_LOGIN_PATH = "/login_with_qrcode_code"
 EXCHANGE_PATH = "/login_with_authorization_code"
 AUTHORIZE_PATH = "/code/authorize"
 SETTINGS_PATH = "/api/web/office/v3/setting_info"
-QR_APP_NAME = "商汤小浣熊官网"
+QR_APP_NAME = "商汤小浣熊"
+LEGACY_QR_APP_NAME = "商汤小浣熊官网"
+QR_SOURCE = "platform"
 OAUTH_APP_NAME = "办公小浣熊客户端"
 CALLBACK_SCHEME = "office-raccoon"
 CALLBACK_HOST = "auth"
@@ -148,16 +161,103 @@ def api_headers(token=None, credentials=None):
     return headers
 
 
-# ---------- 新版：微信扫码登录 ----------
+# ---------- 微信扫码登录（新版 IAM 流程） ----------
+
+
+class QrEndpointUnavailable(RuntimeError):
+    """新版扫码接口不可用（用于自动回退旧版扫码流程）。"""
 
 
 def new_qr_code():
-    """32 位 hex code（与官方客户端 WordArray.random(16) 同形）。"""
+    """32 位 hex code（旧版流程本地生成，与官方客户端 WordArray.random(16) 同形）。"""
     return uuid.uuid4().hex
 
 
-def qr_url(code):
-    query = urllib.parse.urlencode({"code": code, "appname": QR_APP_NAME})
+def iam_headers(language="zh-Hans"):
+    """IAM 接口请求头（与官网登录页一致：只带 Accept / Accept-Language）。"""
+    return {
+        "Accept": "application/json",
+        "Accept-Language": language,
+    }
+
+
+def _positive_number(value, default):
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if number <= 0:
+        return default
+    return number
+
+
+def _poll_interval(value):
+    """轮询间隔：官方页面限制在 1~60 秒。"""
+    return max(1.0, min(60.0, _positive_number(value, POLL_INTERVAL)))
+
+
+def create_qr_code():
+    """向 IAM 申请一次性扫码二维码，返回服务端下发的 qrcode_code / scan_path。
+
+    官方登录页在用户同意协议后调用 `POST /api/iam/v1/auth/mp/qrcode`，
+    响应里带 `qrcode_code`、`scan_path`、`expires_in`、`poll_interval`。
+    """
+    body = {}
+    product_code = (os.environ.get("RACCOON_QR_PRODUCT_CODE") or "").strip()
+    if product_code:
+        body["product_codes"] = [product_code]
+    response = request("POST", IAM_BASE + IAM_QR_PATH, headers=iam_headers(),
+                       body=body, retries=1)
+    if response.status_code in (404, 405, 501):
+        raise QrEndpointUnavailable("HTTP %s" % response.status_code)
+    payload = json_of(response)
+    if response.status_code >= 400 or payload.get("code") not in ("OK", 0):
+        message = first_text(payload.get("message"), payload.get("msg")) or ("HTTP %s" % response.status_code)
+        raise RuntimeError("获取扫码二维码失败：%s" % message)
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    code = first_text(data.get("qrcode_code"))
+    scan_path = first_text(data.get("scan_path"))
+    if not code or not scan_path:
+        raise RuntimeError("获取扫码二维码失败：响应缺少 qrcode_code / scan_path")
+    return {
+        "qrcode_code": code,
+        "scan_path": scan_path,
+        "expires_in": _positive_number(data.get("expires_in"), 300.0),
+        "poll_interval": _positive_number(data.get("poll_interval"), POLL_INTERVAL),
+    }
+
+
+def _valid_scan_path(scan_path):
+    """校验服务端下发的扫码落地页路径（必须同源相对路径，禁止跳外域）。"""
+    path = str(scan_path or "").strip()
+    if (not path.startswith("/") or path.startswith("//")
+            or any(char in path for char in "\\ \t\r\n#")):
+        raise ValueError("扫码落地页路径无效：%r" % (scan_path,))
+    decoded = urllib.parse.unquote(path)
+    if (decoded.startswith("//") or re.search(r"%[0-9a-fA-F]{2}", decoded)
+            or any(char in decoded for char in "\\ \t\r\n#")):
+        raise ValueError("扫码落地页路径无效：%r" % (scan_path,))
+    return path
+
+
+def build_qr_url(scan_path, code):
+    """拼二维码链接：`<站点><scan_path>?code=…&appname=…&source=platform`。"""
+    path = _valid_scan_path(scan_path)
+    base = urllib.parse.urlsplit(ORIGIN)
+    url = urllib.parse.urlunsplit((base.scheme, base.netloc, path, "", ""))
+    query = urllib.parse.urlencode({
+        "code": code,
+        "appname": QR_APP_NAME,
+        "source": QR_SOURCE,
+    })
+    return url + "?" + query
+
+
+def legacy_qr_url(code):
+    """旧版二维码链接（本地造 code + 官网落地页，无 source 参数）。"""
+    query = urllib.parse.urlencode({"code": code, "appname": LEGACY_QR_APP_NAME})
     return ORIGIN + "/login/mp?" + query
 
 
@@ -190,7 +290,36 @@ def show_qr(url, png_path=None):
 
 
 def poll_qr(code):
-    """轮询一次扫码状态：pending / logging / canceled / success。"""
+    """轮询一次扫码状态（IAM 接口）：pending / logging / canceled / success / expired。"""
+    try:
+        response = request("POST", IAM_BASE + IAM_QR_POLL_PATH, headers=iam_headers(),
+                           body={"qrcode_code": code}, retries=1)
+        payload = json_of(response)
+    except Exception:
+        return {"status": "pending"}
+    code_value = payload.get("code")
+    if code_value == "AUTH_QRCODE_EXPIRED":
+        return {"status": "expired"}
+    if response.status_code >= 400 or code_value not in ("OK", 0):
+        return {"status": "pending"}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    status = str(data.get("status") or "")
+    token = first_text(data.get("access_token"), data.get("accessToken"))
+    token_type = str(data.get("token_type") or "").lower()
+    if status == "success" and token_type and token_type != "bearer":
+        return {"status": "pending"}
+    return {
+        "status": status,
+        "access": token,
+        "refresh": first_text(data.get("refresh_token"), data.get("refreshToken")),
+        "office_identity": credential_org_code(data),
+        "poll_interval": data.get("poll_interval"),
+        "expires_in": data.get("expires_in"),
+    }
+
+
+def poll_qr_legacy(code):
+    """旧版轮询（`login_with_qrcode_code`），仅 `--legacy-qr` 回退时使用。"""
     try:
         response = request("POST", AUTH_BASE + QR_LOGIN_PATH, headers=api_headers(),
                            body={"qrcode_code": code}, retries=1)
@@ -207,20 +336,97 @@ def poll_qr(code):
     }
 
 
-def qr_login(png_path=None):
-    """微信扫码登录主流程（超时 5 分钟，二维码过期自动刷新）。"""
-    deadline = time.time() + LOGIN_TIMEOUT
-    code = new_qr_code()
-    url = qr_url(code)
+def cancel_qr(code):
+    """尽力取消当前二维码（刷新 / 超时时调用，失败忽略）。"""
+    if not code:
+        return
+    try:
+        request("PUT", IAM_BASE + IAM_QR_PATH, headers=iam_headers(),
+                body={"qrcode_code": code, "status": "canceled"}, retries=1)
+    except Exception:
+        pass
+
+
+def confirm_iam_session(token):
+    """把 IAM 登录态确认到业务会话（官方登录页在带 product_code 登录时同样调用）。"""
+    if not token:
+        return False
+    headers = api_headers(token)
+    headers["Content-Type"] = "application/json"
+    try:
+        response = request("POST", AUTH_BASE + IAM_CONFIRM_PATH, headers=headers,
+                           body={}, retries=1)
+        payload = json_of(response)
+    except Exception:
+        return False
+    return response.status_code < 400 and payload.get("code") in (0, "OK")
+
+
+def _print_qr(url, png_path=None):
     print("\n👉 请用微信扫一扫下面的二维码（登录「商汤小浣熊」）：")
     shown = show_qr(url, png_path)
     print("🔗 %s" % url)
     if not shown:
         print("   （未安装 qrcode，终端无法直接显示二维码：pip install qrcode 即可；")
         print("     或把上面的链接自行生成二维码后用微信扫，亦可用 --web 走旧版授权）")
+    return shown
+
+
+def _qr_login_iam(png_path=None):
+    """新版扫码主流程：服务端下发 qrcode_code → 扫码 → IAM 轮询换 token。"""
+    deadline = time.time() + LOGIN_TIMEOUT
+    qr = create_qr_code()
+    code = qr["qrcode_code"]
+    url = build_qr_url(qr["scan_path"], code)
+    _print_qr(url, png_path)
+    scanned = False
+    interval = _poll_interval(qr["poll_interval"])
+    expires_at = time.time() + qr["expires_in"]
+
+    def refresh_qr():
+        nonlocal qr, code, url, scanned, interval, expires_at
+        cancel_qr(code)
+        qr = create_qr_code()
+        code = qr["qrcode_code"]
+        url = build_qr_url(qr["scan_path"], code)
+        interval = _poll_interval(qr["poll_interval"])
+        expires_at = time.time() + qr["expires_in"]
+        scanned = False
+        log("♻️ 二维码已过期，已刷新，请重新扫码")
+        show_qr(url)
+        print("🔗 %s" % url)
+
+    while time.time() < deadline:
+        if time.time() >= expires_at:
+            refresh_qr()
+        state = poll_qr(code)
+        status = state["status"]
+        if status == "success" and state.get("access"):
+            confirm_iam_session(state["access"])
+            return {
+                "token": state["access"],
+                "refresh_token": state.get("refresh", ""),
+                "office_identity": state.get("office_identity", ""),
+            }
+        if status in ("canceled", "expired"):
+            refresh_qr()
+        elif status == "logging" and not scanned:
+            log("📱 已扫码，请在微信里确认")
+            scanned = True
+        time.sleep(interval)
+    cancel_qr(code)
+    raise RuntimeError("登录超时（5 分钟），请重新运行")
+
+
+def _qr_login_legacy(png_path=None):
+    """旧版扫码主流程（本地造 code + login_with_qrcode_code）。"""
+    deadline = time.time() + LOGIN_TIMEOUT
+    code = new_qr_code()
+    url = legacy_qr_url(code)
+    _print_qr(url, png_path)
     scanned = False
     while time.time() < deadline:
-        state = poll_qr(code)
+        state = poll_qr_legacy(code)
         status = state["status"]
         if status == "success" and state.get("access"):
             return {
@@ -230,7 +436,7 @@ def qr_login(png_path=None):
             }
         if status == "canceled":
             code = new_qr_code()
-            url = qr_url(code)
+            url = legacy_qr_url(code)
             log("♻️ 二维码已过期，已刷新，请重新扫码")
             show_qr(url)
             print("🔗 %s" % url)
@@ -240,6 +446,20 @@ def qr_login(png_path=None):
             scanned = True
         time.sleep(POLL_INTERVAL)
     raise RuntimeError("登录超时（5 分钟），请重新运行")
+
+
+def qr_login(png_path=None, legacy=False):
+    """微信扫码登录主流程（超时 5 分钟，二维码过期自动刷新）。
+
+    默认走新版 IAM 扫码流程；`legacy=True` 或新接口不可用时回退旧版流程。
+    """
+    if legacy:
+        return _qr_login_legacy(png_path)
+    try:
+        return _qr_login_iam(png_path)
+    except QrEndpointUnavailable as error:
+        log("⚠️ 新版扫码接口不可用（%s），回退旧版扫码流程" % error)
+        return _qr_login_legacy(png_path)
 
 
 # ---------- 旧版：网页授权（office-raccoon:// 回调） ----------
@@ -380,6 +600,7 @@ def main():
     args = sys.argv[1:]
     do_verify = "--no-verify" not in args
     use_web = "--web" in args
+    use_legacy_qr = "--legacy-qr" in args
     use_auth_file = "--auth-file" in args
     note = ""
     png_path = ""
@@ -411,7 +632,7 @@ def main():
         credentials = login_from_auth_file(auth_file)
         log("✅ 已从 auth.json 导入登录态（%s）" % auth_file)
     else:
-        credentials = web_login() if use_web else qr_login(png_path)
+        credentials = web_login() if use_web else qr_login(png_path, legacy=use_legacy_qr)
     log("✅ 登录成功  token=%s" % mask(credentials["token"]))
     if do_verify:
         verify(credentials)
@@ -433,7 +654,7 @@ def main():
     if credentials.get("refresh_token"):
         print("💡 已带 refresh_token：脚本会自动续期（约 30 天滚动）")
     else:
-        print("💡 上游本次未下发 refresh_token：access 约 2~3 小时有效，过期需重新登录")
+        print("💡 本次未下发 refresh_token：IAM access_token 有效期约 30 天（JWT exp），到期重跑登录工具即可")
     return 0
 
 

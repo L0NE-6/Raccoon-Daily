@@ -22,7 +22,7 @@
    RACCOON_TOKENS   【必填】多账号用换行或 & 分隔：
        token
        备注|token
-       备注|token|refresh_token   ← 推荐；access 只活 2~3 小时，带 RT 才能自动续期
+       备注|token|refresh_token   ← 旧版登录（带 RT 可自动续期）；新版扫码只给 token（约 30 天）
        备注|token|refresh_token|office_identity   ← 组织账号可附带显式组织身份
      token 为 xiaohuanxiong.com 的登录 JWT（带不带 Bearer 前缀都行）
    RACCOON_TOKEN_FILE   可选，续期缓存文件路径（默认脚本同目录 raccoon_tokens.json）
@@ -1520,7 +1520,7 @@ def refresh_account(account):
             "updated": int(time.time() * 1000),
         }
         save_token_store(state)
-        log("   🔄 登录态已续期（access 2~3 小时有效，refresh 已滚动保存）")
+        log("   🔄 登录态已续期（refresh 已滚动保存）")
         return True
     raise last_error or RuntimeError("续期失败")
 
@@ -1535,7 +1535,7 @@ def ensure_token_fresh(account):
     if account.get("refresh") or load_token_store()["accounts"].get(account.get("_key") or ""):
         refresh_account(account)
     elif exp <= time.time():
-        raise AuthExpired("access_token 已过期（约 2~3 小时有效），请用 raccoon_login.py 重新登录")
+        raise AuthExpired("access_token 已过期，请用 raccoon_login.py 重新登录")
 
 
 def call_with_auth(account, fn):
@@ -1681,7 +1681,7 @@ def main():
     if with_rt:
         log("🔁 refresh_token 自动续期: %d/%d 个账号已启用" % (with_rt, len(accounts)))
     else:
-        log("ℹ️ 未带 refresh_token：access 约 2~3 小时有效，过期后需用 raccoon_login.py 重新登录")
+        log("ℹ️ 未带 refresh_token：过期后需用 raccoon_login.py 重新登录（新版扫码 token 约 30 天）")
 
     report = []
     for index, account in enumerate(accounts, 1):
